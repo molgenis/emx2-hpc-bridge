@@ -9,7 +9,7 @@ from emx2_hpc_bridge.emx2_status import Emx2JobStatus
 from emx2_hpc_bridge.job_store import JobStatus, JobStore
 from emx2_hpc_bridge.job_workspace import JobWorkspace
 from emx2_hpc_bridge.slurm_monitor import SlurmJob
-from emx2_hpc_bridge.task_poller import GraphQLError, TaskPoller
+from emx2_hpc_bridge.task_poller import GraphQLError, TaskPoller, result_filename
 
 
 def is_mutation(body):
@@ -363,7 +363,14 @@ class FakeJobsServerWithLookup(FakeJobsServer):
             response = MagicMock()
             jobs = []
             if job_id in self.status:
-                jobs = [{"id": job_id, "status": {"label": self.status[job_id]}}]
+                job = next(j for j in self.jobs if j["id"] == job_id)
+                jobs = [
+                    {
+                        "id": job_id,
+                        "input": job.get("input"),
+                        "status": {"label": self.status[job_id]},
+                    }
+                ]
             response.json.return_value = {"data": {"Jobs": jobs}}
             return response
         return super().post(url, json, timeout, data, files)
@@ -497,6 +504,41 @@ def test_result_is_posted_to_output_column(tmp_path):
     assert server.outputs == {"job-1": ("result.xlsx", b"PK spreadsheet")}
     assert server.status["job-1"] == Emx2JobStatus.COMPLETED.value
     assert poller.job_store.get("job-1").status is JobStatus.COMPLETED
+
+
+def test_result_is_named_after_input_file(tmp_path):
+    job = {
+        "id": "job-1",
+        "input": {
+            "url": "/extractJobs/api/file/Jobs/input/abc",
+            "filename": "Smith et al 2024.pdf",
+            "extension": "pdf",
+        },
+    }
+    poller, server, slurm = make_submit_poller(tmp_path, jobs=(job,))
+    poller.run(max_polls=1)
+    slurm.complete("100", result=b"PK spreadsheet")
+    poller.run(max_polls=1)
+    assert server.outputs == {"job-1": ("Smith et al 2024.xlsx", b"PK spreadsheet")}
+
+
+@pytest.mark.parametrize(
+    "input_file, expected",
+    [
+        ({"filename": "paper.pdf", "extension": "pdf"}, "paper.xlsx"),
+        ({"filename": "paper.PDF", "extension": "pdf"}, "paper.xlsx"),
+        ({"filename": "paper.v2.pdf"}, "paper.v2.xlsx"),
+        ({"filename": "paper", "extension": "pdf"}, "paper.xlsx"),
+        ({"filename": "../../etc/paper.pdf", "extension": "pdf"}, "paper.xlsx"),
+        ({"filename": "C:\\docs\\paper.pdf", "extension": "pdf"}, "paper.xlsx"),
+        ({"filename": ".pdf", "extension": "pdf"}, "result.xlsx"),
+        ({"filename": "", "extension": "pdf"}, "result.xlsx"),
+        ({}, "result.xlsx"),
+        (None, "result.xlsx"),
+    ],
+)
+def test_result_filename(input_file, expected):
+    assert result_filename(input_file) == expected
 
 
 def test_result_upload_is_multipart_graphql_request(tmp_path):

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import time
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Callable
 from urllib.parse import urljoin
 
@@ -49,6 +50,10 @@ JOB_STATUS_QUERY = """
 query Job($filter: JobsFilter) {
   Jobs(filter: $filter) {
     id
+    input {
+      filename
+      extension
+    }
     status {
       label
     }
@@ -96,6 +101,25 @@ mutation update($value:[JobsInput]){update(Jobs:$value){message}}
 # a part's name for that part
 RESULT_PART = "resultFile"
 XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def result_filename(input_file: dict | None) -> str:
+    """Name the result after the job's input: `paper.pdf` gives `paper.xlsx`.
+
+    Falls back to OUTPUT_FILENAME when the input has no usable name.
+    """
+    info = input_file or {}
+    # Only the base name; a client may have sent a full path
+    name = PureWindowsPath(PurePosixPath(info.get("filename") or "").name).name
+    extension = info.get("extension")
+    if extension and name.lower().endswith(f".{extension}".lower()):
+        name = name[: -len(extension) - 1]
+    elif not extension:
+        name = PurePosixPath(name).stem
+    name = name.strip()
+    if not name or name in (".", ".."):
+        return OUTPUT_FILENAME
+    return f"{name}.xlsx"
 
 
 class InputUnavailableError(Exception):
@@ -197,8 +221,10 @@ class TaskPoller:
         """Upload the job's result to its output column and mark it COMPLETED.
 
         Both in one mutation, so the server never has a COMPLETED job without
-        its result.
+        its result. The result is named after the job's input file.
         """
+        job = self.fetch_job(job_id) or {}
+        filename = result_filename(job.get("input"))
         row = {
             "id": job_id,
             "status": {"label": Emx2JobStatus.COMPLETED.value},
@@ -209,19 +235,23 @@ class TaskPoller:
                 UPDATE_JOBS_MUTATION,
                 {"value": [row]},
                 f"Posting result of job {job_id}",
-                files={RESULT_PART: (OUTPUT_FILENAME, f, XLSX_CONTENT_TYPE)},
+                files={RESULT_PART: (filename, f, XLSX_CONTENT_TYPE)},
             )
+
+    def fetch_job(self, job_id: str) -> dict | None:
+        """Return the job's status and input name on the server, or None if
+        the job is gone."""
+        variables = {"filter": {"id": {"equals": [job_id]}}}
+        data = self._graphql(JOB_STATUS_QUERY, variables, f"Fetching job {job_id}")
+        jobs = data.get("Jobs") or []
+        return jobs[0] if jobs else None
 
     def fetch_job_status(self, job_id: str) -> Emx2JobStatus | None:
         """Return the job's status on the server, or None if the job is gone."""
-        variables = {"filter": {"id": {"equals": [job_id]}}}
-        data = self._graphql(
-            JOB_STATUS_QUERY, variables, f"Fetching status of job {job_id}"
-        )
-        jobs = data.get("Jobs") or []
-        if not jobs:
+        job = self.fetch_job(job_id)
+        if job is None:
             return None
-        return Emx2JobStatus((jobs[0].get("status") or {}).get("label"))
+        return Emx2JobStatus((job.get("status") or {}).get("label"))
 
     def claim_job(self, job_id: str) -> str:
         """Claim a job by setting its status to PENDING; returns the job id."""
