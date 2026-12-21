@@ -1,19 +1,34 @@
 import logging
+import sys
 
-from .config import Config
-from .job_store import JobStore
-from .job_workspace import JobWorkspace
-from .slurm_monitor import SlurmMonitor
-from .slurm_submitter import SlurmSubmitter
-from .task_poller import TaskPoller
+# Configure logging before the local imports: importing config reads the
+# environment and can fail, and that error should be logged in this format too.
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+logging.captureWarnings(True)
 
 logger = logging.getLogger(__name__)
 
 
+def _log_uncaught(exc_type, exc, tb):
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc, tb)
+        return
+    logger.critical("Uncaught exception", exc_info=(exc_type, exc, tb))
+
+
+sys.excepthook = _log_uncaught
+
+from .config import Config  # noqa: E402
+from .job_store import JobStore  # noqa: E402
+from .job_workspace import JobWorkspace  # noqa: E402
+from .slurm_monitor import SlurmMonitor  # noqa: E402
+from .slurm_submitter import SlurmSubmitter  # noqa: E402
+from .task_poller import TaskPoller  # noqa: E402
+
+
 def main():
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-    )
     logger.info(
         "Connecting to %s with schema %s", Config.emx2_server, Config.emx2_schema
     )
